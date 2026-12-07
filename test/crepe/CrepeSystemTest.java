@@ -11,6 +11,21 @@ import crepe.cart.RemoveExtraCommand;
 import crepe.cart.RemoveOptionalIngredientCommand;
 import crepe.cart.RemoveSauceCommand;
 import crepe.exception.BusinessRuleException;
+import crepe.exception.PersistenceException;
+import crepe.notification.Notification;
+import crepe.order.Order;
+import crepe.order.OrderHistory;
+import crepe.order.OrderItem;
+import crepe.order.OrderService;
+import crepe.order.OrderStatus;
+import crepe.order.Receipt;
+import crepe.payment.CardPayment;
+import crepe.payment.CashOnPickup;
+import crepe.payment.PaymentMethod;
+import crepe.payment.PaymentMethodType;
+import crepe.payment.PaymentStatus;
+import crepe.payment.RefundService;
+import crepe.persistence.JsonOrderRepository;
 import crepe.product.CustomCrepe;
 import crepe.product.ExtraIngredientDecorator;
 import crepe.product.Ingredient;
@@ -24,11 +39,21 @@ import crepe.product.CrepeType;
 import crepe.product.ReadyMadeCrepe;
 import crepe.product.Recipe;
 
-/** Tests for core product, pattern, cart and discount rules. */
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+/** Tests for business rules, patterns, storage and order flows. */
 public class CrepeSystemTest {
     private static int passed = 0;
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws IOException {
         MenuCatalog catalog = MenuCatalog.createDefault();
 
         testReadyMadeAndOptionalRemoval(catalog);
@@ -36,9 +61,13 @@ public class CrepeSystemTest {
         testBuilderValidationAndSuccess(catalog);
         testCommandsAndUndoPerCartItem(catalog);
         testDiscountCalculatorFloorRounding();
+        testCardFailureRetryAndRefund(catalog);
+        testCashOnPickupLifecycle(catalog);
+        testJsonPersistenceCorruptBackupAndReorder(catalog);
 
         System.out.println("ALL " + passed + " TESTS PASSED.");
     }
+
     private static void testReadyMadeAndOptionalRemoval(MenuCatalog catalog) {
         Recipe berry = catalog.getRecipe("RM-01");
         ReadyMadeCrepe p = new ReadyMadeCrepe(berry);
@@ -200,6 +229,152 @@ public class CrepeSystemTest {
         assertEquals(15005, calc.calculateDiscount(150059), "Floor rounding down to integer UZS");
         assertEquals(150059 - 15005, calc.calculateTotal(150059), "Total equals subtotal minus floored discount");
         passed++;
+    }
+
+    private static void testCardFailureRetryAndRefund(MenuCatalog catalog) throws IOException {
+        Path tempFile = Files.createTempFile("crepe_test_card_", ".json");
+        Files.deleteIfExists(tempFile);
+        try {
+            List<String> notifications = new ArrayList<>();
+            Notification sink = notifications::add;
+            OrderHistory history = new OrderHistory(new JsonOrderRepository(tempFile));
+            // Fail first, succeed on retry
+            Map<PaymentMethodType, PaymentMethod> methods = new EnumMap<>(PaymentMethodType.class);
+            methods.put(PaymentMethodType.CARD, new CardPayment(0.0, new Random(1)));
+            methods.put(PaymentMethodType.CASH_ON_PICKUP, new CashOnPickup());
+
+            OrderService service = new OrderService(history, methods, new RefundService(), sink);
+            Cart cart = new Cart();
+            cart.addCrepe(new ReadyMadeCrepe(catalog.getRecipe("RM-04")));
+            cart.addCrepe(new ReadyMadeCrepe(catalog.getRecipe("RM-05")));
+            cart.addCrepe(new ReadyMadeCrepe(catalog.getRecipe("RM-06"))); // 170,000 - 10% = 153,000
+
+            Order order = service.checkout(cart, PaymentMethodType.CARD);
+            assertTrue(cart.isEmpty(), "Cart emptied after checkout");
+            assertEquals(OrderStatus.PENDING_PAYMENT, order.getStatus(), "Failed card sets PENDING_PAYMENT");
+            assertEquals(PaymentStatus.FAILED, order.getPaymentStatus(), "Failed card sets FAILED payment status");
+            assertEquals(17000, order.getDiscount(), "10% discount persisted");
+            assertEquals(153000, order.getTotal(), "Discounted total verified");
+
+            methods.put(PaymentMethodType.CARD, new CardPayment(1.0, new Random(1)));
+            OrderService retryService = new OrderService(history, methods, new RefundService(), sink);
+            Order retried = retryService.retryPayment(order.getOrderId());
+            assertEquals(OrderStatus.CONFIRMED, retried.getStatus(), "Retry sets CONFIRMED");
+            assertEquals(PaymentStatus.PAID, retried.getPaymentStatus(), "Retry sets PAID");
+
+            // Cancel refunds
+            Order cancelled = retryService.cancelOrder(retried.getOrderId());
+            assertEquals(OrderStatus.CANCELLED, cancelled.getStatus(), "Cancelled status");
+            assertEquals(PaymentStatus.REFUNDED, cancelled.getPaymentStatus(), "Paid order refunded on cancel");
+            assertTrue(new Receipt(cancelled, catalog).render().contains("Refunded"), "Receipt shows refund");
+            assertTrue(!notifications.isEmpty(), "Notifications sent");
+            passed++;
+        } finally {
+            Files.deleteIfExists(tempFile);
+        }
+    }
+
+    private static void testCashOnPickupLifecycle(MenuCatalog catalog) throws IOException {
+        Path tempFile = Files.createTempFile("crepe_test_cash_", ".json");
+        Files.deleteIfExists(tempFile);
+        try {
+            OrderHistory history = new OrderHistory(new JsonOrderRepository(tempFile));
+            Map<PaymentMethodType, PaymentMethod> methods = new EnumMap<>(PaymentMethodType.class);
+            methods.put(PaymentMethodType.CARD, new CardPayment(1.0, new Random(1)));
+            methods.put(PaymentMethodType.CASH_ON_PICKUP, new CashOnPickup());
+
+            OrderService service = new OrderService(history, methods, new RefundService(), msg -> {});
+            Cart cart = new Cart();
+            cart.addCrepe(new ReadyMadeCrepe(catalog.getRecipe("RM-01")));
+
+            Order order = service.checkout(cart, PaymentMethodType.CASH_ON_PICKUP);
+            assertEquals(OrderStatus.CONFIRMED, order.getStatus(), "Cash order confirmed immediately");
+            assertEquals(PaymentStatus.UNPAID, order.getPaymentStatus(), "Cash order starts UNPAID");
+
+            // Unpaid: no pickup
+            assertThrows(BusinessRuleException.class, () -> service.confirmPickup(order.getOrderId()), "Pickup requires payment");
+
+            service.payCashAtPickup(order.getOrderId());
+            assertEquals(PaymentStatus.PAID, order.getPaymentStatus(), "Paid after cash collection");
+
+            Order completed = service.confirmPickup(order.getOrderId());
+            assertEquals(OrderStatus.COMPLETED, completed.getStatus(), "Completed after pickup");
+            assertTrue(!completed.canBeCancelled(), "Completed order cannot be cancelled");
+            passed++;
+        } finally {
+            Files.deleteIfExists(tempFile);
+        }
+    }
+
+    private static void testJsonPersistenceCorruptBackupAndReorder(MenuCatalog catalog) throws IOException {
+        Path tempDir = Files.createTempDirectory("crepe_persist_");
+        Path jsonFile = tempDir.resolve("orders.json");
+        try {
+            JsonOrderRepository repo = new JsonOrderRepository(jsonFile);
+            OrderHistory history = new OrderHistory(repo);
+            Map<PaymentMethodType, PaymentMethod> methods = Map.of(
+                    PaymentMethodType.CARD, new CardPayment(1.0, new Random(1)),
+                    PaymentMethodType.CASH_ON_PICKUP, new CashOnPickup()
+            );
+            OrderService service = new OrderService(history, methods, new RefundService(), msg -> {});
+
+            Cart cart = new Cart();
+            ReadyMadeCrepe rm = new ReadyMadeCrepe(catalog.getRecipe("RM-01"));
+            rm.removeOptional(catalog.getIngredient("sweet_walnuts"));
+            CrepeComponent decoratedRm = new ExtraIngredientDecorator(rm, catalog.getIngredient("sweet_banana"));
+            cart.addCrepe(decoratedRm);
+
+            CrepeComponent custom = new CrepeBuilder()
+                    .selectCategory(CrepeCategory.SWEET)
+                    .selectBase(catalog.getByoOption(IngredientRole.BASE, "sweet_base_cocoa"))
+                    .selectMainFilling(catalog.getByoOption(IngredientRole.MAIN_FILLING, "sweet_mascarpone"))
+                    .addSauce(catalog.getByoOption(IngredientRole.SAUCE, "sweet_sauce_caramel"))
+                    .addExtra(catalog.getIngredient("sweet_oreo"))
+                    .build();
+            cart.addCrepe(custom);
+
+            Order saved = service.checkout(cart, PaymentMethodType.CARD);
+            String receipt = new Receipt(saved, catalog).render();
+            assertTrue(receipt.contains("Removed ingredients: Toasted Walnuts"), "Receipt names removed ingredient");
+            assertTrue(!receipt.contains("sweet_walnuts") && !receipt.contains("READY_MADE"),
+                    "Receipt hides internal IDs and enum names");
+
+            // Reload
+            OrderHistory reloaded = new OrderHistory(new JsonOrderRepository(jsonFile));
+            reloaded.load();
+            assertEquals(1, reloaded.getAll().size(), "Reloaded 1 order from JSON");
+            Order loadedOrder = reloaded.findById(saved.getOrderId()).orElseThrow();
+            assertEquals(saved.getTotal(), loadedOrder.getTotal(), "Total matches after JSON round-trip");
+
+            // Reorder
+            OrderItem item0 = loadedOrder.getItems().get(0);
+            CrepeComponent rebuilt0 = item0.rebuild(catalog);
+            assertTrue(rebuilt0.hasExtra(catalog.getIngredient("sweet_banana")), "Reordered ready-made keeps extra");
+            assertEquals(decoratedRm.getPrice(), rebuilt0.getPrice(), "Reordered ready-made price matches catalog");
+
+            OrderItem item1 = loadedOrder.getItems().get(1);
+            CrepeComponent rebuilt1 = item1.rebuild(catalog);
+            assertTrue(rebuilt1.hasExtra(catalog.getIngredient("sweet_oreo")), "Reordered custom keeps extra");
+            assertEquals(custom.getPrice(), rebuilt1.getPrice(), "Reordered custom price matches catalog");
+
+            // Corrupt file is kept
+            Files.writeString(jsonFile, "{not valid json", StandardCharsets.UTF_8);
+            assertThrows(PersistenceException.class, reloaded::load, "Corrupt JSON throws PersistenceException");
+            long backupCount = Files.list(tempDir)
+                    .filter(p -> p.getFileName().toString().startsWith("orders.json.corrupt."))
+                    .count();
+            assertEquals(1L, backupCount, "Corrupt file preserved with .corrupt.<timestamp> backup");
+            passed++;
+        } finally {
+            Files.walk(tempDir)
+                    .sorted((a, b) -> b.compareTo(a))
+                    .forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (IOException ignored) {
+                        }
+                    });
+        }
     }
 
     private static void assertTrue(boolean condition, String msg) {
